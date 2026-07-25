@@ -247,7 +247,7 @@ class TestProcessorHashMap:
 
 
 # ======================================================================
-# End-to-End Test (1 test)
+# Single End-to-End Test
 # ======================================================================
 
 class TestEndToEnd:
