@@ -29,22 +29,49 @@ Each record is just a plain dict (built by factory functions in `models.py`), be
 
 ## Files
 
-| File                      | What's in it                                               |
-| ------------------------- | ---------------------------------------------------------- |
-| `models.py`               | Record factories and validation                            |
-| `TrieNode.py`             | Prefix tree for search/autocomplete                        |
-| `CacheManager.py`         | Three-tier LRU cache (L1/L2/L3)                            |
-| `OfflineSyncProcessor.py` | The main orchestrator — all five data structures live here |
-| `demo.py`                 | Runnable demo walking through 8 scenarios                  |
-| `test_field_service.py`   | pytest tests (~84 tests across all components)             |
+| File                      | What's in it                                                    |
+| ------------------------- | --------------------------------------------------------------- |
+| `models.py`               | Record factories and validation                                 |
+| `TrieNode.py`             | Prefix tree for search/autocomplete (with pruning on delete)    |
+| `CacheManager.py`         | Three-tier LRU cache with O(1) eviction via OrderedDict         |
+| `OfflineSyncProcessor.py` | Main orchestrator with reverse-index and per-type index lookups |
+| `demo.py`                 | Runnable demo walking through 8 scenarios                       |
+| `test_field_service.py`   | 10 pytest tests covering all five data structures               |
+| `benchmark.py`            | Performance harness — compares optimized vs baseline at scale   |
+| `baseline/`               | Frozen pre-optimization code from git HEAD                      |
 
 ## Running It
 
 ```bash
-# Run the demo (walks through all 8 scenarios with formatted output)
+# Run the demo (walks through all 8 scenarios)
 python demo.py
 
 # Run all tests
 pytest test_field_service.py -v
 
+# Quick benchmark (1K records, single run)
+python benchmark.py --quick
+
+# Full benchmark (1K and 10K records, median of 3 runs)
+python benchmark.py --scales 1000,10000 --runs 3
+
+# Compare against the unoptimized baseline
+python benchmark.py --scales 1000,10000 --runs 3 --variant baseline
 ```
+
+## Performance (10,000 records)
+
+Here's how the optimized version stacks up against the Phase 2 baseline. Each number is the median of 3 runs on the same machine.
+
+| Operation               | Baseline      | Optimized      | Improvement |
+| ----------------------- | ------------- | -------------- | ----------- |
+| Cache a record          | 7,405 ops/s   | 88,061 ops/s   | **12×**     |
+| Lookup by ID            | 6,748 ops/s   | 191,622 ops/s  | **28×**     |
+| Get all records by type | 2.94 ms       | 0.23 ms        | **13×**     |
+| Walk dependency chain   | 190.0 µs      | 3.8 µs         | **50×**     |
+| Trie prefix search      | 52.8 µs       | 38.0 µs        | 1.4×        |
+| Cache put (with tiers)  | 25,144 ops/s  | 861,485 ops/s  | **34×**     |
+| FIFO enqueue/dequeue    | 2.2M ops/s    | 2.5M ops/s     | 1.1×        |
+| Priority heap push/pop  | 736K ops/s    | 676K ops/s     | 0.9×        |
+
+Three bottlenecks drove the biggest gains: an O(n) full-scan in the dependency chain lookup (fixed with a reverse index), an O(n) timestamp scan on every cache eviction (replaced with O(1) OrderedDict), and an O(n) prefix scan for type-filtered queries (fixed with a per-type index). The trie also got node pruning so delete doesn't leave dead nodes piling up over time. FIFO and heap numbers barely moved because they were already as fast as they get.

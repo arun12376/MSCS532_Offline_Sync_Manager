@@ -5,6 +5,25 @@ can quickly find records by typing partial name prefixes --- even without
 a network connection.
 
 All words are stored lowercased for case-insensitive search.
+
+----
+Phase 3 Optimization (August 2026)
+----
+
+**Node pruning on delete.**  The baseline ``delete()`` removed the
+``record_id`` but never pruned empty non-root nodes.  Over many
+insert/delete cycles dead nodes accumulated indefinitely, bloating
+memory and slowing every subsequent DFS.  The new implementation walks
+the insertion path backward after removal and deletes any node that has
+become childless and non-terminal.
+
+    Example: after inserting then deleting "xyz", the baseline kept
+    three orphaned nodes (x-y-z) in the trie forever.  The optimised
+    version prunes all three.
+
+**Behaviour preserved.**  ``insert``, ``search``, ``starts_with``, and
+``delete`` maintain their original signatures and semantics.  The only
+observable difference is reduced memory growth under churn.
 """
 
 from typing import Dict, List, Optional
@@ -14,7 +33,7 @@ class TrieNode:
     """A node in the prefix tree (Trie).
 
     Each node represents a character in one or more indexed words.
-    Terminal nodes (is_end_of_word=True) carry the record_ids whose
+    Terminal nodes (``is_end_of_word=True``) carry the ``record_ids`` whose
     names end at that position.
     """
 
@@ -81,23 +100,70 @@ class TrieNode:
     def delete(self, word: str, record_id: str) -> bool:
         """Remove a single *record_id* association from *word*.
 
-        This only removes the record_id from the terminal node's list;
-        it does NOT prune empty nodes from the trie (keep the structure
-        for potential future insertions).
+        Phase 3 change — node pruning:
+            After removing the record_id, this method walks back up the
+            insertion path and deletes any node that has become childless
+            and non-terminal.  This prevents dead nodes from accumulating
+            over many insert/delete cycles.
+
+            Example: after inserting then deleting "xyz", the baseline
+            kept three orphaned nodes (x-y-z) in the trie forever.  The
+            optimised version prunes all three.
 
         Returns:
             True if the record_id was found and removed, False otherwise.
         """
-        node = self._get_node(word.lower())
-        if node is None or not node.is_end_of_word:
+        word_lower = word.lower()
+
+        # ---- Step 1: traverse to the terminal node, recording the path ----
+        # We need the full path (char, node) pairs so we can walk backward
+        # during the pruning phase.  root is path[0] with char=None.
+        path: List[tuple] = [(None, self)]  # (char_used_to_reach_node, node)
+        node = self
+        for char in word_lower:
+            if char not in node.children:
+                return False  # word not in trie
+            node = node.children[char]
+            path.append((char, node))
+
+        # ---- Step 2: verify terminal node ----
+        if not node.is_end_of_word:
             return False
-        if record_id in node.record_ids:
-            node.record_ids.remove(record_id)
-            # If no more records end here, mark accordingly.
-            if not node.record_ids:
-                node.is_end_of_word = False
-            return True
-        return False
+        if record_id not in node.record_ids:
+            return False
+
+        # ---- Step 3: remove the record_id ----
+        node.record_ids.remove(record_id)
+        if not node.record_ids:
+            # No more records terminate here.
+            node.is_end_of_word = False
+
+        # ---- Step 4: prune empty nodes bottom-up ----
+        # Walk from the terminal node back toward the root.  A node is
+        # "empty" (dead) when it has no children AND no records end at it.
+        # We stop at the first non-empty node encountered — everything
+        # below it was part of the just-deleted word's exclusive suffix.
+        #
+        # We never delete the root node itself (i > 0 guard).
+        for i in range(len(path) - 1, 0, -1):
+            char, current = path[i]
+            _, parent = path[i - 1]
+
+            # A node is dead when:
+            #   1. No children (empty dict)
+            #   2. No records terminate here (not is_end_of_word)
+            #   3. Not the root (guaranteed by range start)
+            if not current.children and not current.is_end_of_word:
+                # Detach this node from its parent.
+                if parent is not None and char in parent.children:
+                    del parent.children[char]
+                # Continue upward — this node's parent may now also be empty.
+            else:
+                # This node still serves a purpose (has other children or
+                # is a terminal for another record).  Stop pruning.
+                break
+
+        return True
 
     # ------------------------------------------------------------------
     # Internal helpers

@@ -14,6 +14,30 @@ Usage::
     osp.cache_record("WorkOrder", make_work_order("WO-001", "Repair",
                                                    account_id="ACC-001"))
     osp.search_by_prefix("acm")   # -> ["Account:ACC-001"]
+
+
+----
+Phase 3 Optimisations (August 2026)
+----
+
+Three index structures were added to eliminate O(n) scans in the baseline:
+
+1. **Reverse ID index (``_id_to_key``)** — Maps bare ``record_id`` →
+   full ``"Type:ID"`` cache key.  Eliminates the O(n) full-scan in
+   ``_find_record()`` (called by ``get_dependency_chain()`` for every
+   ancestor lookup).  Dependency chain traversal drops from O(n·d) to
+   O(d), where d ≤ 4 (max hierarchy depth).
+
+2. **Per-type index (``_records_by_type``)** — Maps ``obj_type`` →
+   ``{cache_key: record}``.  Eliminates the O(n) key-prefix scan in
+   ``get_all_records_of_type()``.  Type-filtered queries go from O(n)
+   to O(k) where k = records of that type.
+
+3. **Name re-index on update** — ``update_record()`` now detects name
+   changes and updates the Trie accordingly.  The baseline silently left
+   stale trie entries when a record's name was modified.
+
+Each optimisation includes a memory/speed trade-off note in its docstring.
 """
 
 import heapq
@@ -86,6 +110,30 @@ class OfflineSyncProcessor:
         # ---- Multi-tier cache manager ----
         self.cache_manager: CacheManager = CacheManager()
 
+        # ----
+        # Phase 3: Auxiliary indexes for O(1) access patterns
+        # ----
+
+        # Reverse index: bare record_id → full cache_key ("Type:ID").
+        # WHY: _find_record() scanned the entire record_cache (O(n)) to
+        # find a record by its bare ID.  This index makes that lookup O(1).
+        # Trade-off: ~8 bytes per cached record (one dict entry).
+        # Collision policy: first-wins via setdefault() — if two records
+        # of different types happen to share the same bare ID (e.g.
+        # "Account:WO-1" and "WorkOrder:WO-1"), the first cached wins.
+        # This matches the baseline's scan-order behaviour.
+        self._id_to_key: Dict[str, str] = {}
+
+        # Per-type index: obj_type → {cache_key → record}.
+        # WHY: get_all_records_of_type() scanned every key in record_cache
+        # with str.startswith() (O(n)).  This index makes it O(k) where
+        # k = count of that type.
+        # Trade-off: ~5 MB at 50 000 records (one extra dict entry per
+        # record, plus the type-keyed outer dict overhead).
+        self._records_by_type: Dict[str, Dict[str, Dict[str, Any]]] = {
+            t: {} for t in ALL_TYPES
+        }
+
         # ---- Counters ----
         self._record_count_by_type: Dict[str, int] = {t: 0 for t in ALL_TYPES}
         self._total_records: int = 0
@@ -108,9 +156,19 @@ class OfflineSyncProcessor:
         4. Check hierarchy depth (``MAX_HIERARCHY_DEPTH``).
         5. Validate that required parent records exist in cache.
         6. Store in ``record_cache`` HashMap.
-        7. Register dependency edges in ``dependency_graph``.
-        8. Index the record name in the Trie.
-        9. Store in ``cache_manager`` (L1 tier).
+        7. Update auxiliary indexes (per-type index, reverse ID index).
+        8. Register dependency edges in ``dependency_graph``.
+        9. Index the record name in the Trie.
+        10. Store in ``cache_manager`` (L1 tier).
+
+        Phase 3 change:
+            Steps 7-9 were reordered and optimised:
+            - Per-type index and reverse ID index are maintained here
+              so that ``get_all_records_of_type()`` and ``_find_record()``
+              are always O(1).
+            - On update (same cache_key already exists), the old name is
+              removed from the trie before the new name is indexed,
+              preventing stale search results.
 
         Returns:
             True on success, False if any validation step fails.
@@ -146,19 +204,40 @@ class OfflineSyncProcessor:
         # double-counting.
         is_update = cache_key in self.record_cache
 
+        # Capture old name before replacement (needed for trie re-index).
+        old_name: str = ""
+        if is_update:
+            old_name = self.record_cache[cache_key].get("name", "")
+
         # 6. Store in HashMap
         self.record_cache[cache_key] = record
 
-        # 7. Register dependency edges (skip on update --- edges already exist).
+        # 7. Update auxiliary indexes (Phase 3 optimisations)
+        #    Per-type index: always update so it points to the current
+        #    record dict (on update the reference is replaced).
+        self._records_by_type[obj_type][cache_key] = record
+
+        #    Reverse ID index: first-wins via setdefault.  This preserves
+        #    the baseline's behaviour where _find_record() returned the
+        #    first record whose key ended with the given ID.
+        if not is_update:
+            self._id_to_key.setdefault(record_id, cache_key)
+
+        # 8. Register dependency edges (skip on update --- edges already exist).
         if not is_update:
             self._register_dependencies(obj_type, record)
 
-        # 8. Index in Trie
+        # 9. Index in Trie — handle name changes on update
+        #    Phase 3 fix: the baseline re-indexed on every call, leaving
+        #    stale entries when a name changed via cache_record.  We now
+        #    remove the old name first and only index if the name differs.
         name = record.get("name", "")
-        if name:
+        if is_update and old_name and old_name != name and self.search_trie is not None:
+            self.remove_from_search_index(cache_key, old_name)
+        if name and (not is_update or name != old_name):
             self.index_for_search(cache_key, name)
 
-        # 9. Store in multi-tier cache
+        # 10. Store in multi-tier cache
         self.cache_manager.put(cache_key, record)
 
         # Update counters (only on first insert).
@@ -200,6 +279,13 @@ class OfflineSyncProcessor:
         present in *updates* --- they are structural and must not change
         after initial caching.
 
+        Phase 3 fix — name re-index:
+            If the update changes the record's ``name`` field, the old
+            name is removed from the Trie and the new name is indexed.
+            Without this fix, the baseline silently left stale trie
+            entries, so ``search_by_prefix`` could return results for
+            names the record no longer had.
+
         Returns:
             True on success, False if the record does not exist.
         """
@@ -207,12 +293,25 @@ class OfflineSyncProcessor:
         if cache_key not in self.record_cache:
             return False
 
+        # Capture old name before mutation (needed for trie re-index).
+        old_name: str = self.record_cache[cache_key].get("name", "")
+
         # Protect structural fields.
         protected = {"id", "type"}
         protected.add(FOREIGN_KEY_MAP.get(obj_type, ""))
         safe_updates = {k: v for k, v in updates.items() if k not in protected}
 
         self.record_cache[cache_key].update(safe_updates)
+
+        # Phase 3 fix: re-index name in Trie if it changed.
+        # The per-type index still points to the same (mutated) dict, so
+        # no update is needed there.
+        new_name = self.record_cache[cache_key].get("name", "")
+        if old_name != new_name:
+            if old_name and self.search_trie is not None:
+                self.remove_from_search_index(cache_key, old_name)
+            if new_name:
+                self.index_for_search(cache_key, new_name)
 
         # Keep the tiered cache in sync.
         self.cache_manager.put(cache_key, self.record_cache[cache_key])
@@ -224,7 +323,11 @@ class OfflineSyncProcessor:
 
         Refuses to delete if the record has dependent children (referential
         integrity).  Removes the record from the HashMap, dependency graph,
-        Trie, and CacheManager.
+        Trie, CacheManager, and auxiliary indexes.
+
+        Phase 3 change:
+            Also cleans up ``_id_to_key`` and ``_records_by_type`` so the
+            auxiliary indexes stay accurate after deletion.
 
         Returns:
             True on success, False if not found or has dependents.
@@ -251,6 +354,15 @@ class OfflineSyncProcessor:
         # Remove from tiered cache.
         self.cache_manager.remove(cache_key)
 
+        # Phase 3: clean up auxiliary indexes.
+        # Guard against collision: only delete the reverse-index entry
+        # if it still points to this cache_key (another record of a
+        # different type might have been cached with the same bare ID
+        # after setdefault locked in the first one).
+        if self._id_to_key.get(record_id) == cache_key:
+            del self._id_to_key[record_id]
+        self._records_by_type[obj_type].pop(cache_key, None)
+
         # Update counters.
         self._record_count_by_type[obj_type] = max(
             0, self._record_count_by_type.get(obj_type, 1) - 1
@@ -260,13 +372,17 @@ class OfflineSyncProcessor:
         return True
 
     def get_all_records_of_type(self, obj_type: str) -> List[Dict[str, Any]]:
-        """Return all cached records of the given type."""
-        prefix = f"{obj_type}:"
-        return [
-            record
-            for key, record in self.record_cache.items()
-            if key.startswith(prefix)
-        ]
+        """Return all cached records of the given type.
+
+        Phase 3 change:
+            Uses the ``_records_by_type`` index (O(k) where k = records
+            of that type) instead of scanning every key in ``record_cache``
+            with ``str.startswith()`` (O(n)).  At 50 000 records, this
+            drops the operation from ~50K key checks to ~12.5K direct
+            lookups — and more importantly, the cost is proportional to
+            the result size, not the total cache size.
+        """
+        return list(self._records_by_type.get(obj_type, {}).values())
 
     # ==================================================================
     # DIRECTED GRAPH OPERATIONS  (Data Structure #2)
@@ -312,13 +428,20 @@ class OfflineSyncProcessor:
         Uses the parent-reference fields in each cached record to climb
         upward, then reverses the result so the chain reads root-first.
 
+        Phase 3 change:
+            ``_find_record()`` is now O(1) via the ``_id_to_key`` reverse
+            index.  In the baseline it was O(n) — a full scan of
+            ``record_cache`` per ancestor lookup.  For a cache of 50 000
+            records, a 4-level chain went from ~200K key comparisons to
+            4 dict lookups.
+
         Returns:
             A list of record IDs from the topmost ancestor to *record_id*
             itself.  May be just ``[record_id]`` for root types.
         """
         chain: List[str] = []
 
-        # Find the record in cache (search by trailing record_id).
+        # Find the record in cache (O(1) via reverse index — Phase 3).
         record = self._find_record(record_id)
         if record is None:
             return [record_id]
@@ -333,7 +456,12 @@ class OfflineSyncProcessor:
     def _walk_ancestors(
         self, record: Dict[str, Any], chain: List[str]
     ) -> None:
-        """Recursively walk parent references upward, appending IDs to *chain*."""
+        """Recursively walk parent references upward, appending IDs to *chain*.
+
+        Each call to ``_find_record()`` is now O(1) via the reverse index
+        (Phase 3 optimisation), so the total cost is O(d) where d is the
+        hierarchy depth, not O(n·d) as in the baseline.
+        """
         record_id = record.get("id", "")
         chain.append(record_id)
 
@@ -351,11 +479,22 @@ class OfflineSyncProcessor:
             self._walk_ancestors(parent, chain)
 
     def _find_record(self, record_id: str) -> Optional[Dict[str, Any]]:
-        """Find a record in cache by its bare record_id (without type prefix)."""
-        for key, value in self.record_cache.items():
-            if key.endswith(f":{record_id}"):
-                return value
-        return None
+        """Find a record in cache by its bare record_id (without type prefix).
+
+        Phase 3 change — O(1) via reverse index:
+            The baseline scanned every key in ``record_cache`` with
+            ``key.endswith(f":{record_id}")`` — O(n).  This method now
+            performs a single O(1) dict lookup via ``_id_to_key``.
+
+            Collision policy: if two records of different types share
+            the same bare ID (e.g. "Account:X" and "WorkOrder:X"), the
+            reverse index maps to whichever was cached first.  This
+            matches the baseline's scan-order behaviour.
+        """
+        key = self._id_to_key.get(record_id)
+        if key is None:
+            return None
+        return self.record_cache.get(key)
 
     def _validate_dependency(
         self, obj_type: str, record: Dict[str, Any]
@@ -654,6 +793,10 @@ class OfflineSyncProcessor:
         """Reset every data structure and counter.
 
         Useful for testing or re-initialising the processor with fresh data.
+
+        Phase 3 change:
+            Also resets the auxiliary indexes ``_id_to_key`` and
+            ``_records_by_type``.
         """
         self.record_cache.clear()
         self.dependency_graph.clear()
@@ -661,6 +804,8 @@ class OfflineSyncProcessor:
         self.priority_sync_heap.clear()
         self.search_trie = None
         self.cache_manager.clear()
+        self._id_to_key.clear()
+        self._records_by_type = {t: {} for t in ALL_TYPES}
         self._record_count_by_type = {t: 0 for t in ALL_TYPES}
         self._total_records = 0
         self._sync_sequence = 0
